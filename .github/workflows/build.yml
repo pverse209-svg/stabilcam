@@ -1,0 +1,207 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/kz/stabil/cam
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          echo 'android.useAndroidX=true' > gradle.properties
+          echo 'org.gradle.jvmargs=-Xmx2g' >> gradle.properties
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'kz.stabil.cam'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'kz.stabil.cam'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies {
+              def cx = '1.3.4'
+              implementation "androidx.camera:camera-core:$cx"
+              implementation "androidx.camera:camera-camera2:$cx"
+              implementation "androidx.camera:camera-lifecycle:$cx"
+              implementation "androidx.camera:camera-video:$cx"
+              implementation "androidx.camera:camera-view:$cx"
+              implementation 'androidx.activity:activity-ktx:1.9.0'
+              implementation 'androidx.core:core-ktx:1.13.1'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.hardware.camera" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <application android:label="StabilCam"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/kz/stabil/cam/MainActivity.kt <<'EOF'
+          package kz.stabil.cam
+
+          import android.Manifest
+          import android.content.ContentValues
+          import android.content.pm.PackageManager
+          import android.hardware.camera2.CameraCharacteristics
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.view.Gravity
+          import android.widget.*
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.camera2.interop.Camera2CameraInfo
+          import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+          import androidx.camera.core.Camera
+          import androidx.camera.core.CameraSelector
+          import androidx.camera.core.Preview
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.video.*
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+
+          @ExperimentalCamera2Interop
+          class MainActivity : ComponentActivity() {
+              private lateinit var view: PreviewView
+              private lateinit var status: TextView
+              private lateinit var recordButton: Button
+              private var camera: Camera? = null
+              private var capture: VideoCapture<Recorder>? = null
+              private var recording: Recording? = null
+
+              private val ask = registerForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { if (granted(Manifest.permission.CAMERA)) start() else finish() }
+
+              private fun granted(p: String) =
+                  ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  view = PreviewView(this)
+                  status = TextView(this).apply { textSize = 16f; setPadding(30, 80, 30, 0) }
+                  val bar = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER
+                      setPadding(0, 0, 0, 100)
+                  }
+                  fun button(label: String, action: () -> Unit) = Button(this).apply {
+                      text = label
+                      setOnClickListener { action() }
+                      bar.addView(this)
+                  }
+                  button("1x") { camera?.cameraControl?.setZoomRatio(1f) }
+                  recordButton = button("ЖАЗУ") { toggle() }
+                  button("2x") { camera?.cameraControl?.setZoomRatio(2f) }
+                  val root = FrameLayout(this)
+                  root.addView(view)
+                  root.addView(status)
+                  root.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+                  setContentView(root)
+                  ask.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+              }
+
+              private fun start() {
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      val provider = future.get()
+                      val preview = Preview.Builder().build()
+                      preview.setSurfaceProvider(view.surfaceProvider)
+                      val recorder = Recorder.Builder()
+                          .setQualitySelector(QualitySelector.from(
+                              Quality.FHD,
+                              FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
+                          .build()
+
+                      provider.unbindAll()
+                      val selector = CameraSelector.DEFAULT_BACK_CAMERA
+                      val info = selector.filter(provider.availableCameraInfos).first()
+                      val modes = Camera2CameraInfo.from(info).getCameraCharacteristic(
+                          CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                      val supported = modes?.contains(1) == true
+
+                      val video = VideoCapture.Builder(recorder)
+                          .setVideoStabilizationEnabled(supported)
+                          .build()
+                      capture = video
+                      camera = provider.bindToLifecycle(this, selector, preview, video)
+                      status.text = if (supported) "Стабилизация: ҚОСУЛЫ"
+                          else "Бұл телефон стабилизацияға рұқсат бермейді"
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun toggle() {
+                  recording?.let { it.stop(); recording = null; return }
+                  val video = capture ?: return
+                  val values = ContentValues().apply {
+                      put(MediaStore.MediaColumns.DISPLAY_NAME, "stabil_${System.currentTimeMillis()}")
+                      put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                      put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/StabilCam")
+                  }
+                  val output = MediaStoreOutputOptions.Builder(
+                      contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                      .setContentValues(values).build()
+                  var pending = video.output.prepareRecording(this, output)
+                  if (granted(Manifest.permission.RECORD_AUDIO)) pending = pending.withAudioEnabled()
+                  recording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
+                      if (event is VideoRecordEvent.Start) recordButton.text = "ТОҚТАТУ"
+                      if (event is VideoRecordEvent.Finalize) {
+                          recordButton.text = "ЖАЗУ"
+                          recording = null
+                          val message = if (event.hasError()) "Қате: ${event.error}" else "Сақталды"
+                          Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                      }
+                  }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StabilCam
+          path: app/build/outputs/apk/debug/app-debug.apk
